@@ -457,7 +457,6 @@ pub fn finalize(m: &LoadedModule) -> Result<PatchStats, String> {
         // title fixes.)
         crate::engine::init(p.base, p.image);
         crate::titlefix::apply(&mut p, &ranges);
-        // The player's cheat file, last: a cheat never takes a title fix's place (`cheats`).
         crate::cheats::apply(p.image);
     }
     let tramp_used = p.tramp_used;
