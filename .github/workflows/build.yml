@@ -1,0 +1,29 @@
+name: Build Regaliant Windows
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust MSVC
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Download upscalers
+        shell: pwsh
+        run: .\scripts\upscalers.ps1
+
+      - name: Package Regaliant
+        shell: pwsh
+        run: .\scripts\package.ps1
+
+      - name: Upload Build Zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: Regaliant-Cheats-Build
+          path: dist\*.zip
