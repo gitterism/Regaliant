@@ -9,12 +9,15 @@
 mod log;
 mod ehframe;
 mod achievements;
+mod cheats;
 mod audio;
 mod cpucheck;
 mod exception;
 mod gpu;
+mod native_rt;
 mod guestprof;
 mod heap;
+mod recslab;
 mod heapsites;
 mod hosted;
 mod hostcensus;
@@ -25,6 +28,7 @@ mod input;
 mod loader;
 mod pspad;
 mod mem;
+mod memhooks;
 mod sections;
 mod spatial;
 mod patch;
@@ -32,7 +36,6 @@ mod pcsettings;
 mod perfhud;
 mod jobidle;
 mod camhook;
-mod cheats;
 mod gamestep;
 mod game;
 mod dispmode;
@@ -89,6 +92,9 @@ pub struct Config {
     pub compile_bench: Option<Vec<String>>,
     /// `--precompile-all [threads]` (`gpu::compbench::precompile_all`).
     pub precompile_all: Option<usize>,
+    /// `--native-prepare`: the native renderer's preparation from the game's shader library, no
+    /// game (`native_rt::libprep`).
+    pub native_prepare: bool,
     /// `--pb-check write|read` (`gpu::pcache::pb_check`: the launcher's check that the store's
     /// pipelines reach from one process to the next on this PC).
     pub pb_check: Option<String>,
@@ -128,6 +134,12 @@ pub fn paths() -> &'static dsconfig::paths::Paths {
 }
 
 /// This run's output directory (logs, captures).
+/// `<w>x<h>x<layers>` (control commands naming an image by its dimensions).
+fn dims_arg(a: &str) -> Option<(u32, u32, u32)> {
+    let v: Vec<u32> = a.split('x').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    (v.len() == 3).then(|| (v[0], v[1], v[2]))
+}
+
 pub fn run_dir() -> Option<&'static Path> {
     RUN_DIR.get().map(|p| p.as_path())
 }
@@ -151,41 +163,213 @@ fn report_huge_alloc(size: usize) {
     }
 }
 
+/// Memory set aside at the start for the end's message and log when the host heap runs out
+/// (`heap_refused`), given back first.
+static HEAP_RESERVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The end for want of host memory under way (`heap_refused`).
+static HEAP_END: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The player told why the game ends (`fatal_exit`'s message up).
+static TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets `HEAP_RESERVE` aside: 32 MiB of commit, never touched.
+fn reserve_heap_room() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    let p = unsafe { VirtualAlloc(std::ptr::null(), 32 << 20, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+    HEAP_RESERVE.store(p as usize, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host heap refused a request: Windows' commit limit reached (a player's log of
+/// 2026-12-11, issue #5, ended at a bare abort, 0xc0000409 and no message, after "error
+/// 1455"). Tried again for about 3 s while memory frees up, then the game ends with the memory
+/// message, as a refused commit of the game's own memory does (`mem::commit_retry`).
+#[cold]
+#[inline(never)]
+fn heap_refused(size: usize, again: impl Fn() -> *mut u8) -> *mut u8 {
+    use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+    // (A huge request is a misread value, not want of memory: it fails as it would.)
+    if size > HUGE_ALLOC {
+        return std::ptr::null_mut();
+    }
+    // (The thread running the end: the room set aside given back, one more try, then the
+    // request fails, which aborts: waiting here would wait for itself, the game frozen with no
+    // message, the review of 2026-12-12.)
+    if ENDER.try_with(|e| e.get()).unwrap_or(false) {
+        release_heap_room();
+        return again();
+    }
+    // (The end under way: this thread waits for it, as `fatal_exit`'s later callers do.)
+    let wait = || -> ! {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    };
+    if ENDING.load(Relaxed) || HEAP_END.load(Relaxed) {
+        wait();
+    }
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(100));
+        let p = again();
+        if !p.is_null() {
+            return p;
+        }
+    }
+    if HEAP_END.swap(true, SeqCst) {
+        wait();
+    }
+    // (This thread runs the end from here: a refused allocation of its own, the reason's below,
+    // fails at once instead of waiting for itself, the review of 2026-12-12. It may hold a lock
+    // the end needs, the log's: `fatal_exit`'s watchdog then tells the player and ends the game.)
+    let _ = ENDER.try_with(|e| e.set(true));
+    release_heap_room();
+    fatal_exit(EXIT_MEMORY, &format!("out of memory: the host heap refused {size} bytes for 3 s"))
+}
+
+thread_local! {
+    /// This thread runs the end (`fatal_exit`, `no_gpu_exit`): its refused allocations fail at
+    /// once (`heap_refused`).
+    static ENDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Gives `HEAP_RESERVE` back to Windows (once): room for the end's own allocations.
+fn release_heap_room() {
+    let r = HEAP_RESERVE.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if r != 0 {
+        unsafe { windows_sys::Win32::System::Memory::VirtualFree(r as _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+    }
+}
+
+/// The end begun on this thread (`fatal_exit`, `no_gpu_exit`): the room set aside given back,
+/// and a watchdog that tells the player and ends the game if the end has not told them within
+/// 15 s (a thread holding a lock the end needs, the log's, while it waits in `heap_refused`;
+/// stack walks or a log flush stuck under heavy paging). The message is made here, while the
+/// room is free.
+fn end_begun(code: u32, reason: &str) -> PreparedMessage {
+    let _ = ENDER.try_with(|e| e.set(true));
+    release_heap_room();
+    let text = fatal_text(code, reason);
+    // (The message prepared here, its text in UTF-16 and whether it is shown: the watchdog
+    // allocates nothing, and is an ender too, so that memory run out cannot hold it in
+    // `heap_refused` after it has claimed the telling, the review of 2026-12-12.)
+    let told = player_error_prepare(&text);
+    let mine = told.clone();
+    let _ = std::thread::Builder::new().name("end watchdog".into()).spawn(move || {
+        let _ = ENDER.try_with(|e| e.set(true));
+        std::thread::sleep(Duration::from_secs(15));
+        if !TOLD.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            player_error_show(&told);
+            unsafe { windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code) };
+        }
+    });
+    mine
+}
+
+/// Tells the player, unless another thread has (the watchdog: it ends the game once the player
+/// has read its message, so the end waits instead of closing that message under them).
+fn tell_once(m: &PreparedMessage) {
+    if TOLD.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+    player_error_show(m);
+}
+
 unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
     unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        // (A records' worker writing a record: its blocks from its slab, `recslab`.)
+        if recslab::here() && recslab::fits(l.size(), l.align()) {
+            let p = recslab::alloc(l.size(), l.align());
+            if !p.is_null() {
+                if recslab::diag_on() {
+                    recslab::diag_alloc(p, l.size());
+                }
+                return p;
+            }
+        }
         if l.size() > HUGE_ALLOC {
             report_huge_alloc(l.size());
         }
-        let p = unsafe { heap::HostAlloc.alloc(l) };
+        let mut p = unsafe { heap::HostAlloc.alloc(l) };
+        if p.is_null() {
+            p = heap_refused(l.size(), || unsafe { heap::HostAlloc.alloc(l) });
+        }
+        if !p.is_null() {
+            heapsites::count(p, l.size() as i64);
+        }
         if heapsites::tracked(l.size()) {
             heapsites::note_alloc(p, l.size());
         }
         p
     }
     unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        if recslab::here() && recslab::fits(l.size(), l.align()) {
+            let p = recslab::alloc(l.size(), l.align());
+            if !p.is_null() {
+                unsafe { std::ptr::write_bytes(p, 0, l.size()) };
+                if recslab::diag_on() {
+                    recslab::diag_alloc(p, l.size());
+                }
+                return p;
+            }
+        }
         if l.size() > HUGE_ALLOC {
             report_huge_alloc(l.size());
         }
-        let p = unsafe { heap::HostAlloc.alloc_zeroed(l) };
+        let mut p = unsafe { heap::HostAlloc.alloc_zeroed(l) };
+        if p.is_null() {
+            p = heap_refused(l.size(), || unsafe { heap::HostAlloc.alloc_zeroed(l) });
+        }
+        if !p.is_null() {
+            heapsites::count(p, l.size() as i64);
+        }
         if heapsites::tracked(l.size()) {
             heapsites::note_alloc(p, l.size());
         }
         p
     }
     unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        if recslab::owns(p) {
+            if recslab::diag_on() {
+                recslab::diag_free(p);
+            }
+            recslab::free(p);
+            return;
+        }
+        heapsites::count(p, -(l.size() as i64));
         if heapsites::tracked(l.size()) {
             heapsites::note_free(p);
         }
         unsafe { heap::HostAlloc.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        // (A slab's block grown or shrunk: a new block (a slab's again inside a scope), the bytes
+        // copied, the old one freed.)
+        if recslab::owns(p) {
+            let nl = unsafe { std::alloc::Layout::from_size_align_unchecked(new_size, l.align()) };
+            let q = unsafe { self.alloc(nl) };
+            if !q.is_null() {
+                unsafe { std::ptr::copy_nonoverlapping(p, q, l.size().min(new_size)) };
+                if recslab::diag_on() {
+                    recslab::diag_free(p);
+                }
+                recslab::free(p);
+            }
+            return q;
+        }
         if new_size > HUGE_ALLOC {
             report_huge_alloc(new_size);
         }
         if heapsites::tracked(l.size()) {
             heapsites::note_free(p);
         }
-        let q = unsafe { heap::HostAlloc.realloc(p, l, new_size) };
+        let mut q = unsafe { heap::HostAlloc.realloc(p, l, new_size) };
+        if q.is_null() {
+            q = heap_refused(new_size, || unsafe { heap::HostAlloc.realloc(p, l, new_size) });
+        }
+        if !q.is_null() {
+            heapsites::count(p, -(l.size() as i64));
+            heapsites::count(q, new_size as i64);
+        }
         if heapsites::tracked(new_size) {
             heapsites::note_alloc(q, new_size);
         }
@@ -242,6 +426,7 @@ fn parse_args() -> Config {
     let mut pipeline_test = None;
     let mut compile_bench: Option<Vec<String>> = None;
     let mut precompile_all: Option<usize> = None;
+    let mut native_prepare = false;
     let mut pb_check: Option<String> = None;
     let mut translation_fingerprint = false;
     let mut progress = None;
@@ -307,6 +492,7 @@ fn parse_args() -> Config {
                 precompile_all = Some(n.unwrap_or(8));
             }
             "--translation-fingerprint" => translation_fingerprint = true,
+            "--native-prepare" => native_prepare = true,
             "--record-bench" => {
                 let file = args.next().expect("--record-bench needs a capture file");
                 let cs = args.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
@@ -320,9 +506,8 @@ fn parse_args() -> Config {
     }
     if safe_mode {
         // The GPU front end's cautious fallbacks (no arming of GPU-written pages, no held
-        // pages), no upscaler library loaded and no cheats: set before any thread starts or
-        // reads them.
-        for (k, v) in [("DS_FE2_ARM_GPU", "0"), ("DS_C4", "0"), ("DS_UPSCALER", "off"), ("DS_CHEATS", "0")] {
+        // pages) and no upscaler library loaded: set before any thread starts or reads them.
+        for (k, v) in [("DS_FE2_ARM_GPU", "0"), ("DS_C4", "0"), ("DS_UPSCALER", "off")] {
             // SAFETY: still the only thread (parse_args runs before any is started).
             unsafe { set_unless_given(k, v) };
         }
@@ -358,13 +543,14 @@ fn parse_args() -> Config {
         debug,
         // The launcher's translation check and shader preparation (and the compile bench) run
         // no game: no window (each showed an empty one until 2026-11-14) and no message boxes.
-        headless: headless || translation_fingerprint || precompile_all.is_some() || compile_bench.is_some() || prepare_play.is_some() || pb_check.is_some(),
+        headless: headless || translation_fingerprint || precompile_all.is_some() || compile_bench.is_some() || prepare_play.is_some() || pb_check.is_some() || native_prepare,
         control,
         cache,
         pipeline_test,
         record_bench,
         compile_bench,
         precompile_all,
+        native_prepare,
         pb_check,
         translation_fingerprint,
         progress,
@@ -389,12 +575,32 @@ fn prune_runs(runs: &Path, keep: usize) {
     let dated = |p: &Path| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()));
     let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && dated(p) && !p.join("KEEP").exists()).collect();
     dirs.sort();
-    if dirs.len() <= keep {
-        return;
+    let n = dirs.len().saturating_sub(keep);
+    // (The burst frames of the runs kept but the newest BURSTS_KEPT go, all but those their
+    // picture scan flagged: the tours' bursts are full size since 2026-12-13, ~4 MB a frame, and
+    // 100 runs' bursts and dumps had reached ~400 GB by then.)
+    const BURSTS_KEPT: usize = 10;
+    for d in &dirs[n..dirs.len().saturating_sub(BURSTS_KEPT).max(n)] {
+        prune_bursts(d);
     }
-    let n = dirs.len() - keep;
     for d in dirs.into_iter().take(n) {
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A run's burst frames (`<name>_NNNN.png`) removed, but those its picture scan names
+/// (`faultshots.txt`, tools/faultshots.py: a line `  <file>: <why>` each).
+fn prune_bursts(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let flagged: std::collections::HashSet<String> = std::fs::read_to_string(dir.join("faultshots.txt"))
+        .map(|s| s.lines().filter_map(|l| l.strip_prefix("  ").and_then(|l| l.split(':').next()).map(str::to_string)).collect())
+        .unwrap_or_default();
+    let burst = |n: &str| n.strip_suffix(".png").and_then(|s| s.rsplit_once('_')).is_some_and(|(a, d)| !a.is_empty() && d.len() == 4 && d.bytes().all(|b| b.is_ascii_digit()));
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if burst(&name) && !flagged.contains(&name) {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
 }
 
@@ -408,6 +614,15 @@ pub fn keep_run(reason: &str) {
         }
     }
 }
+
+/// The control commands that act on main's renderer alone (`poll_control`): refused while native
+/// runs on its own.
+const MAIN_RENDERER_COMMANDS: &[&str] = &[
+    "armbehind", "atlasprobe", "atprobe", "c4", "c4arm", "c5", "capture", "clearimg", "csdump", "devicelost", "dump", "emucheck",
+    "eqbias", "fillimg", "framewatch", "imgpng", "imgprobe", "imgstat", "itemcensus", "metadrop", "metamap", "passmap", "probe",
+    "ptaudit", "replay", "reupload", "skipcs", "skiprw", "skipvs", "taadump", "texcheck", "timeline", "tiny", "upjitter",
+    "upscaler", "watchwrites", "wbb", "wbs", "wshot",
+];
 
 /// Development control channel (`--control <file>`): executes complete lines
 /// appended to the file since the last poll.
@@ -466,6 +681,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
         let mut parts = line.split_whitespace();
         let cmd = parts.next().unwrap_or("");
         let flip = gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        // (Native on its own, `native_rt::own`: main's renderer is not started, so its diagnosis
+        // commands have nothing to act on, and some would ask for its device.)
+        if native_rt::own() && MAIN_RENDERER_COMMANDS.contains(&cmd) {
+            warn!("control: {cmd}: main's renderer is not running (native runs on its own; DS_NATIVE_MAIN_TEX=1 starts it)");
+            continue;
+        }
         let result = match cmd {
             "press" => {
                 let names = parts.next().unwrap_or("");
@@ -617,12 +838,22 @@ fn poll_control(path: &Path, offset: &mut u64) {
             }
             "burst" => {
                 let name: String = parts.next().unwrap_or("burst").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
-                let count = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(30).clamp(1, 600);
+                let count = parts.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(30);
                 let rest: Vec<&str> = parts.collect();
-                let half = rest.contains(&"half");
-                let nums: Vec<u32> = rest.iter().filter_map(|v| v.parse().ok()).collect();
-                let crop = (nums.len() == 4).then(|| (nums[0], nums[1], nums[2], nums[3]));
-                *hle::libs::videoout::BURST.lock() = Some(hle::libs::videoout::Burst { name, left: count, index: 0, crop, half });
+                // (The native renderer on its own: every frame its presenter shows, from what
+                // reaches the window; `burst <name> <count> [width]`, the window's picture's size
+                // by default (640 pixels wide until 2026-12-13, which averaged single frames'
+                // faults away: the tours as players see the game), up to 3600 frames.)
+                if native_rt::own() {
+                    let width = rest.first().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+                    native_rt::present::request_burst(name, count.clamp(1, 3600), width);
+                } else {
+                    let count = count.clamp(1, 600);
+                    let half = rest.contains(&"half");
+                    let nums: Vec<u32> = rest.iter().filter_map(|v| v.parse().ok()).collect();
+                    let crop = (nums.len() == 4).then(|| (nums[0], nums[1], nums[2], nums[3]));
+                    *hle::libs::videoout::BURST.lock() = Some(hle::libs::videoout::Burst { name, left: count, index: 0, crop, half });
+                }
                 Ok(())
             }
             "dump" => {
@@ -782,6 +1013,161 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         Ok(())
                     }
                     None => Err("usage: find32 <hex u32> | <hex lo>-<hex hi>".into()),
+                }
+            }
+            "native" => {
+                // Diagnosis (the native line's every-frame executor): `native sync <k>`: a sync at
+                // the next flip, then a drift check k flips after it (the executor's own frames
+                // from main's state, compared with main's).
+                match (parts.next(), parts.next().and_then(|v| v.parse::<u64>().ok())) {
+                    (Some("sync"), k) => {
+                        native_rt::exec::request_sync(k.unwrap_or(10));
+                        Ok(())
+                    }
+                    // (`native drift`: a drift check at the next flip, no sync before it.)
+                    (Some("drift"), _) => {
+                        native_rt::exec::request_drift();
+                        Ok(())
+                    }
+                    // (`native set <name> 0|1`: a switch an A/B test flips while the game runs.)
+                    (Some("set"), _) => {
+                        let mut it = line.split_whitespace().skip(2);
+                        match (it.next(), it.next()) {
+                            // (`native set form <n>`: the translation's form n for the listed
+                            // programs, `AB_FORM`.)
+                            (Some("form"), Some(v)) => v.parse::<u8>().map_err(|_| "usage: native set form <n>".to_string()).and_then(native_rt::exec::set_form),
+                            (Some(n), Some(v)) => v.parse::<u8>().map_err(|_| format!("usage: native set {n} <0-255>")).and_then(|v| native_rt::exec::set_switch(n, v)),
+                            _ => Err("usage: native set <name> <value> (0|1 for most), native set form <n>".into()),
+                        }
+                    }
+                    // (`native timeline [flips]`: the submit timeline, `DS_NATIVE_SUBMIT_TIMELINE`, from
+                    // the next flip.)
+                    (Some("timeline"), k) => {
+                        native_rt::shadow::request_timeline(k.unwrap_or(3));
+                        Ok(())
+                    }
+                    // (`native fliplog`: the flip log, `DS_NATIVE_EXEC_FLIPLOG`, from the next flip.)
+                    (Some("fliplog"), _) => {
+                        native_rt::exec::request_fliplog();
+                        Ok(())
+                    }
+                    // (`native wsprobe`: the working set emptied once and its regrowth logged, the
+                    // game's hot set by time scale, diagnosis.)
+                    (Some("wsprobe"), _) => {
+                        native_rt::exec::ws_probe();
+                        Ok(())
+                    }
+                    // (`native gpuprofile`: the executor's next flip but one timed on the GPU, command
+                    // by command, `DS_NATIVE_EXEC_GPU_PROFILE`.)
+                    (Some("gpuprofile"), _) => {
+                        native_rt::exec::request_gpu_profile();
+                        Ok(())
+                    }
+                    // (`native counts`: the execution counts of the programs `DS_NATIVE_COUNT_PROGS`
+                    // names, taken at the executor's next flip into the run folder, diagnosis.)
+                    (Some("counts"), _) => {
+                        native_rt::exec::request_counts();
+                        Ok(())
+                    }
+                    // (`native dumpframe`: the next frame's images the executor wrote, dumped.)
+                    (Some("dumpframe"), _) => {
+                        native_rt::exec::request_frame_dump();
+                        Ok(())
+                    }
+                    // (`native texaudit [fix]`: every native texture's bytes against guest memory's,
+                    // the stale ones logged (with fix, copied in), diagnosis: `tex::request_audit`.)
+                    (Some("texaudit"), _) => {
+                        native_rt::tex::request_audit(line.split_whitespace().nth(2) == Some("fix"));
+                        Ok(())
+                    }
+                    // (`native syncups`: alone mode's uploads after the GPU's effects, diagnosis.)
+                    (Some("syncups"), _) => {
+                        native_rt::exec::request_sync_ups();
+                        Ok(())
+                    }
+                    // (`native coherent`: alone mode's full coherence model from now on, diagnosis.)
+                    (Some("coherent"), _) => {
+                        native_rt::exec::request_coherent();
+                        Ok(())
+                    }
+                    // (`native watchfrom`: the traces and the NaN watch from the next flip.)
+                    (Some("watchfrom"), _) => {
+                        native_rt::exec::request_watch_from();
+                        Ok(())
+                    }
+                    // (`native cmpmirror <hex address> <hex length>`: guest memory there against
+                    // the executor's mirror at its next flip, diagnosis.)
+                    (Some("cmpmirror"), _) => {
+                        let mut w = line.split_whitespace().skip(2).map(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+                        match (w.next().flatten(), w.next().flatten()) {
+                            (Some(a), Some(n)) if n > 0 => {
+                                native_rt::exec::request_cmp_mirror(a, n);
+                                Ok(())
+                            }
+                            _ => Err("usage: native cmpmirror <hex address> <hex length>".into()),
+                        }
+                    }
+                    // (`native cmpprog <hex hash> [n]`: that program's buffers against guest
+                    // memory before its next dispatch, or its next n, diagnosis.)
+                    (Some("cmpprog"), _) => match line.split_whitespace().nth(2).and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
+                        Some(h) if h != 0 => {
+                            let n = line.split_whitespace().nth(3).and_then(|v| v.parse().ok()).unwrap_or(1);
+                            native_rt::exec::request_cmp_prog(h, n);
+                            Ok(())
+                        }
+                        _ => Err("usage: native cmpprog <hex hash> [n]".into()),
+                    },
+                    // (`native cmplog`: the compare log armed again from the next flip, each
+                    // program and resource logged once more, diagnosis.)
+                    (Some("cmplog"), _) => {
+                        native_rt::exec::request_cmp_log();
+                        Ok(())
+                    }
+                    // (`native stalescan`: for the next title flips, each image a command reads
+                    // checked against a later GPU write to another image at its base, diagnosis.)
+                    (Some("stalescan"), _) => {
+                        native_rt::exec::request_stale_scan();
+                        Ok(())
+                    }
+                    // (`native replay <hex hash>+...`: each program's next dispatch checked whole
+                    // against the interpreter on the GPU's data, diagnosis.)
+                    (Some("replay"), _) => {
+                        let hashes: Vec<u64> = line.split_whitespace().nth(2).unwrap_or("").split(['+', ',']).filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).filter(|&h| h != 0).collect();
+                        if hashes.is_empty() {
+                            Err("usage: native replay <hex hash>+...".into())
+                        } else {
+                            native_rt::exec::request_replay(&hashes);
+                            Ok(())
+                        }
+                    }
+                    // (`native clearimage <hex base>+...`: the executor's images there cleared at its
+                    // next flip, diagnosis.)
+                    (Some("clearimage"), _) => {
+                        // (An item `<w>x<h>x<layers>` names the images of that size instead of a
+                        // base: one whose base moves from boot to boot.)
+                        let items: Vec<&str> = line.split_whitespace().nth(2).unwrap_or("").split(['+', ',']).map(str::trim).filter(|a| !a.is_empty()).collect();
+                        let sizes: Vec<(u32, u32, u32)> = items.iter().filter_map(|a| {
+                            let v: Vec<u32> = a.split('x').filter_map(|d| d.parse().ok()).collect();
+                            (v.len() == 3).then(|| (v[0], v[1], v[2]))
+                        }).collect();
+                        let bases: Vec<u64> = items.iter().filter(|a| !a.contains('x') || a.starts_with("0x")).filter_map(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()).collect();
+                        if bases.is_empty() && sizes.is_empty() {
+                            Err("usage: native clearimage <hex base>|<w>x<h>x<layers>+...".into())
+                        } else {
+                            native_rt::exec::request_clear_images(bases);
+                            native_rt::exec::request_clear_sizes(sizes);
+                            Ok(())
+                        }
+                    }
+                    // (`native tracetarget <hex base>`: what touches that surface, from the next flip.)
+                    (Some("tracetarget"), _) => match line.split_whitespace().nth(2).and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
+                        Some(b) => {
+                            native_rt::exec::request_trace_target(b);
+                            Ok(())
+                        }
+                        None => Err("usage: native tracetarget <hex base>".into()),
+                    },
+                    _ => Err("usage: native sync [flips] | native drift | native timeline [flips] | native fliplog | native dumpframe | native syncups | native coherent | native watchfrom | native tracetarget <hex base> | native clearimage <hex base>|<w>x<h>x<layers>+... | native cmpprog <hex hash> | native replay <hex hash>+...".into()),
                 }
             }
             "stick" => {
@@ -976,12 +1362,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 }
             }
             "skipvs" => {
-                // Diagnosis: `skipvs <hex vertex shader address>` toggles
+                // Diagnosis: `skipvs <hex vertex or pixel shader address>` toggles
                 // skipping the draws that use it.
                 match parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
                     Some(a) => {
                         let on = gpu::exec::toggle_skip_vs(a);
-                        info!("control: draws with vertex shader {a:#x} {}", if on { "skipped" } else { "drawn again" });
+                        info!("control: draws with vertex or pixel shader {a:#x} {}", if on { "skipped" } else { "drawn again" });
                         Ok(())
                     }
                     None => Err("usage: skipvs <hex address>".into()),
@@ -1064,7 +1450,9 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 }
             }
             "stacks" => {
-                info!("guest thread stacks:\n{}", thread_summary_ex(true));
+                // (Ours first: the native renderer's threads among them, which no guest wait
+                // record names.)
+                info!("our threads:\n{}guest thread stacks:\n{}", host_thread_stacks(), thread_summary_ex(true));
                 Ok(())
             }
             "status" => {
@@ -1336,6 +1724,13 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 gpu::upscale::framegen::set_test_choice(n);
                 Ok(())
             }
+            "jitterpairs" => {
+                // `jitterpairs <n>`: the title's next n submits logged with the camera views
+                // made since the one before (diagnosis: which view's jitter a frame has).
+                let n = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(16);
+                jitter::pairlog(n);
+                Ok(())
+            }
             "viewdump" => {
                 // `viewdump <n>`: the main camera's view object for the next n title frames,
                 // written to the run folder (diagnosis: frame generation's camera constants).
@@ -1490,15 +1885,25 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 }
             }
             "imgstat" => {
-                // Diagnosis: `imgstat <hex address>` logs value statistics of
-                // the cached images at that guest address.
-                match parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
-                    Some(a) => {
-                        let lines = gpu::images::with(|im| im.stats_at(a));
-                        info!("control: imgstat {a:#x}: {} image(s)\n    {}", lines.len(), lines.join("\n    "));
+                // Diagnosis: `imgstat <hex address>|<w>x<h>x<layers>` logs value statistics of
+                // the cached images at that guest address or of those dimensions
+                // (DS_IMGSTAT_DUMP=1: their texels into the run's folder as well).
+                let arg = parts.next().unwrap_or("");
+                let bases = match dims_arg(arg) {
+                    Some((w, h, l)) => gpu::images::with(|im| im.bases_with_dims(w, h, l)),
+                    None => u64::from_str_radix(arg.trim_start_matches("0x"), 16).ok().into_iter().collect(),
+                };
+                match (!bases.is_empty()).then_some(bases) {
+                    Some(bases) => {
+                        for a in bases {
+                            let lines = gpu::images::with(|im| im.stats_at(a));
+                            info!("control: imgstat {a:#x}: {} image(s)
+    {}", lines.len(), lines.join("
+    "));
+                        }
                         Ok(())
                     }
-                    None => Err("usage: imgstat <hex address>".into()),
+                    None => Err("usage: imgstat <hex address>|<w>x<h>x<layers> (no image)".into()),
                 }
             }
             "tune" => {
@@ -1550,15 +1955,23 @@ fn poll_control(path: &Path, offset: &mut u64) {
                 Ok(())
             }
             "clearimg" => {
-                // Diagnosis: `clearimg <hex address>` zero-fills the cached
-                // images at that guest address.
-                match parts.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
-                    Some(a) => {
-                        let n = gpu::images::with(|im| im.clear_at(a));
-                        info!("control: cleared {n} image(s) at {a:#x}");
-                        Ok(())
+                // Diagnosis: `clearimg <hex address>|<w>x<h>x<layers>` zero-fills the cached
+                // images at that guest address or of those dimensions.
+                let arg = parts.next().unwrap_or("");
+                if let Some((w, h, l)) = dims_arg(arg) {
+                    let bases = gpu::images::with(|im| im.bases_with_dims(w, h, l));
+                    let n: usize = bases.iter().map(|&a| gpu::images::with(|im| im.clear_at(a))).sum();
+                    info!("control: cleared {n} image(s) of {w}x{h}x{l} at {bases:x?}");
+                    Ok(())
+                } else {
+                    match u64::from_str_radix(arg.trim_start_matches("0x"), 16).ok() {
+                        Some(a) => {
+                            let n = gpu::images::with(|im| im.clear_at(a));
+                            info!("control: cleared {n} image(s) at {a:#x}");
+                            Ok(())
+                        }
+                        None => Err("usage: clearimg <hex address>|<w>x<h>x<layers>".into()),
                     }
-                    None => Err("usage: clearimg <hex address>".into()),
                 }
             }
             "vmas" => {
@@ -1579,7 +1992,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
             _ => Err(format!("unknown command '{cmd}'")),
         };
         match result {
-            Ok(()) => info!("control: '{line}' at flip {flip}"),
+            // (With the presents below frame generation's counted so far, where there are any:
+            // the displayed rate of a script's measured phase, `fgnotes.py`.)
+            Ok(()) => match crate::native_rt::present::below_count() {
+                0 => info!("control: '{line}' at flip {flip}"),
+                n => info!("control: '{line}' at flip {flip}; {n} presents below frame generation's"),
+            },
             Err(e) => warn!("control: '{line}': {e}"),
         }
     }
@@ -1751,8 +2169,16 @@ fn fscan(cmd: &str, arg: &str) -> Result<(), String> {
 
 pub fn fatal_report(text: &str) {
     crate::log::write(crate::log::Level::Error, format_args!("{text}"));
+    let (missing, first) = hle::kernel::fs::missing_game_files();
+    if missing > 0 {
+        crate::log::write(crate::log::Level::Error, format_args!("game files: {missing} file(s) the game opened are missing from its folder, the first {first:?}: the copy is incomplete"));
+    }
     if let Some(dir) = RUN_DIR.get() {
-        let _ = std::fs::write(dir.join("crash.txt"), crate::log::redact(text).as_bytes());
+        let mut t = crate::log::redact(text).into_owned();
+        if missing > 0 {
+            t.push_str(&format!("\ngame files missing from the game folder: {missing}, the first {first:?}\n"));
+        }
+        let _ = std::fs::write(dir.join("crash.txt"), t.as_bytes());
     }
     keep_run("crashed (crash.txt)");
 }
@@ -1797,7 +2223,7 @@ fn host_thread_stacks() -> String {
     let mut named: Vec<(String, u32)> = tids
         .into_iter()
         .map(|t| (guestprof::thread_description(t), t))
-        .filter(|(n, _)| (n.starts_with("gpu") || n.starts_with("fe2") || n.starts_with("host") || n.starts_with("forward") || n.starts_with("vblank") || n.starts_with("prepare")) && !n.starts_with("gpu-precompile"))
+        .filter(|(n, _)| (n.starts_with("gpu") || n.starts_with("fe2") || n.starts_with("host") || n.starts_with("forward") || n.starts_with("vblank") || n.starts_with("prepare") || (n.starts_with("native") && !n.starts_with("native-prebuild"))) && !n.starts_with("gpu-precompile"))
         .collect();
     named.sort();
     let mut s = String::new();
@@ -1906,15 +2332,31 @@ pub static HEADLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// Tells the player about a failure in a message box (the log alone reaches no one), unless
 /// this is a development run (`DS_MESSAGES=1` shows them there too) or a headless one.
 pub fn player_error(text: &str) {
+    player_error_show(&player_error_prepare(text));
+}
+
+/// `player_error`'s message made ready: whether it is shown, its title and text in UTF-16.
+#[derive(Clone)]
+struct PreparedMessage {
+    show: bool,
+    title: Vec<u16>,
+    text: Vec<u16>,
+}
+
+fn player_error_prepare(text: &str) -> PreparedMessage {
     let dev = paths().layout == dsconfig::paths::Layout::Dev;
-    let show = std::env::var("DS_MESSAGES").map(|v| v == "1").unwrap_or(!dev);
-    if !show || HEADLESS.load(std::sync::atomic::Ordering::Relaxed) {
+    let show = std::env::var("DS_MESSAGES").map(|v| v == "1").unwrap_or(!dev) && !HEADLESS.load(std::sync::atomic::Ordering::Relaxed);
+    let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    PreparedMessage { show, title: w("Regaliant"), text: w(text) }
+}
+
+/// Shows a prepared message (`player_error_prepare`), allocating nothing.
+fn player_error_show(m: &PreparedMessage) {
+    if !m.show {
         return;
     }
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW};
-    let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let (t, m) = (w("Regaliant"), w(text));
-    unsafe { MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST) };
+    unsafe { MessageBoxW(std::ptr::null_mut(), m.text.as_ptr(), m.title.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST) };
 }
 
 /// What the player is told when the game has to end (`fatal_exit`), with its log folder.
@@ -1925,7 +2367,11 @@ fn fatal_text(code: u32, reason: &str) -> String {
         EXIT_MEMORY => format!("Windows ran out of memory for the game, so it has to close.\n\nClose other programs and start the game again. If it happens again, let Windows manage the page file size (Settings > System > About > Advanced system settings > Performance > Advanced > Virtual memory).{log}"),
         EXIT_START => format!("The game could not start ({reason}).\n\nPlease report it and attach the log.{log}"),
         EXIT_NO_GPU => format!("The game could not start the graphics card ({reason}).\n\nIf Windows reported a graphics driver problem, restart Windows. Otherwise update the graphics driver: the game needs a Vulkan 1.3 graphics card.{log}"),
-        _ => format!("The game met an error it cannot recover from and has to close.\n\nPlease report it and attach the log.{log}"),
+        _ => match hle::kernel::fs::missing_game_files() {
+            // (A copy missing files the game opened: the crash comes from them, issues #56 and #57.)
+            (n, first) if n > 0 => format!("The game has to close because {n} of its files are missing from the game folder, for example:\n{}\n\nCopy the game from your PS5 again and choose the new folder in the launcher.{log}", first.first().map(|p| p.trim_start_matches('/')).unwrap_or_default()),
+            _ => format!("The game met an error it cannot recover from and has to close.\n\nPlease report it and attach the log.{log}"),
+        },
     }
 }
 
@@ -2046,7 +2492,7 @@ fn single_instance(cfg: &Config) {
     // (The launcher's translation check runs no game either and ends before any part of a
     // session's start-up: holding the lock, it turned away a Play pressed while it ran,
     // 2026-11-14.)
-    if cfg.precompile_all.is_some() || cfg.compile_bench.is_some() || cfg.translation_fingerprint || cfg.pb_check.is_some() {
+    if cfg.precompile_all.is_some() || cfg.compile_bench.is_some() || cfg.translation_fingerprint || cfg.pb_check.is_some() || cfg.native_prepare {
         return;
     }
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
@@ -2058,6 +2504,12 @@ fn single_instance(cfg: &Config) {
     // for, up to 30 s. (The review of 2026-11-20: such a start was told the game was already
     // running, with nothing to be seen.)
     let preparing = cfg.prepare_play.is_none() && ask_preparation_to_stop(cfg);
+    // (The native renderer's preparation holds its stores, never this lock, until its jobs end:
+    // this session's stores wait for it, up to 20 s, rather than open for reading only and keep
+    // nothing all session, the review of 2026-12-13.)
+    if preparing {
+        ::native::store::wait_for_writer_until(Instant::now() + Duration::from_secs(20));
+    }
     // (Kept for the process's life: never closed.)
     let mut h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     if !h.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS && preparing {
@@ -2114,11 +2566,12 @@ pub fn no_gpu_exit(reason: &str) -> ! {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
+    let text = end_begun(EXIT_NO_GPU, reason);
     display::restore_on_exit();
     session_ended();
     crate::log::write(crate::log::Level::Error, format_args!("terminating: {reason}"));
     crate::log::try_flush();
-    player_error(&fatal_text(EXIT_NO_GPU, reason));
+    tell_once(&text);
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), EXIT_NO_GPU);
     }
@@ -2127,28 +2580,79 @@ pub fn no_gpu_exit(reason: &str) -> ! {
     }
 }
 
+/// A compile the game went on from when the driver crashed in it (`native::crashguard`'s
+/// `recovered`): the watch below starts watching.
+static COMPILE_RECOVERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn compile_recovered() {
+    COMPILE_RECOVERED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The watch after a compile the game went on from when the driver crashed in it
+/// (`native::crashguard`): a lock one of the abandoned driver frames held could stop anything
+/// after it (the next compile, a shader module, a submit, an allocation): the game would freeze
+/// for good, with no word, worse than the crash. Once a recovery happened it ends the game as a
+/// stopped graphics card when for two minutes the game's frames stand still (where it runs: the
+/// walk's flips), or, before the game's first frame and in the preparation, guarded compiles stay
+/// in progress and none finishes. Started with the session, idle until then: a thread started
+/// after the crash could wait for good on the loader's lock (the review of 2026-12-13). Its time
+/// is its own wakes, so a PC's sleep does not count.
+fn compile_watch() {
+    let _ = std::thread::Builder::new().name("compile watch".into()).spawn(|| {
+        use std::sync::atomic::Ordering::Relaxed;
+        const WAKE: Duration = Duration::from_secs(5);
+        const STILL_WAKES: u32 = 24;
+        let (mut done, mut flip, mut still) = (0u64, 0u64, 0u32);
+        loop {
+            std::thread::sleep(WAKE);
+            let (d, f) = (::native::crashguard::DONE.load(Relaxed), native_rt::exec::WALK_FLIP.load(Relaxed));
+            let moved = if f != 0 { f != flip } else { d != done || ::native::crashguard::ACTIVE.load(Relaxed) == 0 };
+            (done, flip) = (d, f);
+            if moved || !COMPILE_RECOVERED.load(Relaxed) {
+                still = 0;
+                continue;
+            }
+            still += 1;
+            if still >= STILL_WAKES {
+                let what = if f != 0 { "the game's frames stood still for two minutes" } else { "a pipeline compile stood still for two minutes" };
+                fatal_exit(EXIT_DEVICE_LOST, &format!("{what} after the graphics driver crashed in an earlier compile the game went on from"));
+            }
+        }
+    });
+}
+
 pub fn fatal_exit(code: u32, reason: &str) -> ! {
     if ENDING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         loop {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
+    let text = end_begun(code, reason);
     // Exclusive fullscreen's display mode back first (the desktop must not stay changed).
     display::restore_on_exit();
     session_ended();
     // (This session's crash suspects: a fatal compile crash was recorded by its report already,
     // and no other end here is one; left behind, the next session would have listed them.)
     gpu::pcache::clear_crash_suspects();
+    ::native::store::clear_crash_suspects();
     // After a fault, every thread's frames (what the others were doing:
     // the title's teardown when a job read freed memory).
-    let summary = if reason == "fatal exception" { thread_summary_ex(true) } else { thread_summary() };
+    // (None at the memory's end: built before the player is told, it could take the room given
+    // back for the message, the review of 2026-12-12.)
+    let summary = if code == EXIT_MEMORY {
+        String::new()
+    } else if reason == "fatal exception" {
+        thread_summary_ex(true)
+    } else {
+        thread_summary()
+    };
     crate::log::write(crate::log::Level::Error, format_args!("terminating: {reason}\n{summary}"));
     crate::log::try_flush();
     // The player is told (the game's window out of the way of the message).
     if let Some(w) = gpu::vk::window::get() {
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(w.hwnd as _, windows_sys::Win32::UI::WindowsAndMessaging::SW_MINIMIZE) };
     }
-    player_error(&fatal_text(code, reason));
+    tell_once(&text);
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code);
     }
@@ -2190,6 +2694,7 @@ pub fn hung(why: &str, code: i32) -> ! {
     session_ended();
     // (Its compiles in flight stay on record: a compile that does not return is a reason to end.)
     gpu::pcache::clear_crash_suspects_keep_inflight();
+    ::native::store::clear_crash_suspects();
     crate::log::flush();
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code as u32);
@@ -2209,6 +2714,7 @@ pub fn shutdown(code: i32) -> ! {
     // (A clean end: faults the driver took itself were not crashes, `pcache::note_crash_suspect`;
     // nor did Streamline end the start, `upscale::streamline_settled`.)
     gpu::pcache::clear_crash_suspects();
+    ::native::store::clear_crash_suspects();
     gpu::upscale::streamline_trial_end();
     // (The exact key specs still queued: written, the session's last ones.)
     gpu::precompile::exact_flush();
@@ -2328,6 +2834,62 @@ fn apply_diagnostics() -> Vec<String> {
 /// replace them (`set_unless_given`).
 static DIAGNOSTICS_SET: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
 
+/// The switches the native renderer runs with when it is the game's renderer (the user,
+/// 2026-12-10 night: in this line the native renderer replaces main's, and the game runs on it
+/// the way players start it): its executor alone, drawing every frame with its own textures and
+/// presenting through its own swapchain (`native_rt::own`), main's renderer never started. They
+/// are the set every measurement of the native line ran with (local-data's std-alone vars and the
+/// cull programs' GPU chains), each set only where the environment (a developer's run, the
+/// player's diagnostics.txt) does not give it. `DS_RENDERER=main`: main's renderer instead (its
+/// code stays in its folders, unused).
+const NATIVE_DEFAULTS: [(&str, &str); 18] = [
+    ("DS_NATIVE_SHADOW", "1"),
+    ("DS_NATIVE_EXEC", "verify"),
+    ("DS_NATIVE_EXEC_DRAWS", "1"),
+    ("DS_NATIVE_EXEC_CONTINUOUS", "1"),
+    ("DS_NATIVE_PRESENT", "1"),
+    ("DS_NATIVE_ALONE", "1"),
+    ("DS_C4", "0"),
+    ("DS_NATIVE_SHADOW_EVERY", "600"),
+    ("DS_NATIVE_EXEC_CHECK", "1000000"),
+    ("DS_NATIVE_EXEC_CHECK_FROM", "1150"),
+    ("DS_NATIVE_EXEC_HOLD_CHECKS", "0"),
+    ("DS_NATIVE_EXEC_CHECK_WAIT_S", "240"),
+    ("DS_NATIVE_COMPARE", "0"),
+    ("DS_NATIVE_COMPARE_SAVE_EVERY", "4"),
+    ("DS_NATIVE_COMPARE_SAVES", "10"),
+    ("DS_NATIVE_COMPARE_SAMPLE", "0"),
+    ("DS_NATIVE_EXEC_LOW_MEMORY_MIB", "1"),
+    ("DS_NATIVE_GPU_CHAINS", "9c5f1fe2d67ef309+6543924b2d9b7f72+70a0b2657f6ae89e"),
+];
+
+/// Whether the game runs on main's renderer (`DS_RENDERER=main`), else the native one.
+pub(crate) fn main_renderer() -> bool {
+    std::env::var("DS_RENDERER").is_ok_and(|v| v.trim().eq_ignore_ascii_case("main"))
+}
+
+/// Sets `NATIVE_DEFAULTS` unless main's renderer is asked for.
+/// SAFETY: at the start of `main`, before any thread of ours (as `apply_diagnostics`).
+unsafe fn apply_renderer_defaults() {
+    if main_renderer() {
+        return;
+    }
+    for (k, v) in NATIVE_DEFAULTS {
+        if std::env::var_os(k).is_none() {
+            unsafe { std::env::set_var(k, v) };
+        }
+    }
+}
+
+/// The renderer's log line: native's switches given other values than its defaults listed.
+fn renderer_line() -> String {
+    if main_renderer() {
+        return "renderer: main's (DS_RENDERER=main)".into();
+    }
+    let other: Vec<String> = NATIVE_DEFAULTS.iter().filter_map(|(k, v)| std::env::var(k).ok().filter(|g| g != v).map(|g| format!("{k}={g}"))).collect();
+    if other.is_empty() { "renderer: native (its switches as by default)".into() } else { format!("renderer: native (switches given other values: {})", other.join(", ")) }
+}
+
 /// Sets `k` to `v` unless the environment gave it a value of its own: a value from the
 /// player's diagnostics.txt does not count (safe mode's and the self-play's settings win over
 /// it). SAFETY: only before any thread of ours starts.
@@ -2351,6 +2913,18 @@ fn main() {
             gpu::upscale::probe_streamline(std::path::Path::new(&args.next().unwrap_or_default()));
         }
     }
+    // `--probe-dlss <dir>`: native's own separate check that Streamline loads
+    // (`native_rt::dlss_check::probe`), the same way.
+    {
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some("--probe-dlss") {
+            unsafe {
+                use windows_sys::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX};
+                SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+            }
+            native_rt::dlss_check::probe(std::path::Path::new(&args.next().unwrap_or_default()));
+        }
+    }
     // Per-monitor DPI awareness for the whole process, before any window, monitor or surface is
     // asked about (a player's report, 2026-11-23: at 175% Windows scaling the picture covered the
     // top-left 2194x1234 of a 3840x2160 fullscreen. Only the window's thread was aware; the
@@ -2365,7 +2939,7 @@ fn main() {
     // The preparation's runs keep the PC from sleeping while they last.
     {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        if args.iter().any(|a| matches!(a.as_str(), "--headless" | "--prepare-play" | "--precompile-all" | "--pb-check" | "--translation-fingerprint" | "--compile-bench")) {
+        if args.iter().any(|a| matches!(a.as_str(), "--headless" | "--prepare-play" | "--precompile-all" | "--pb-check" | "--translation-fingerprint" | "--compile-bench" | "--native-prepare")) {
             HEADLESS.store(true, std::sync::atomic::Ordering::Relaxed);
             unsafe {
                 use windows_sys::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX};
@@ -2373,7 +2947,7 @@ fn main() {
             }
         }
         // (The helper processes load no Streamline: `upscale::HELPER`.)
-        if args.iter().any(|a| matches!(a.as_str(), "--prepare-play" | "--precompile-all" | "--pb-check" | "--translation-fingerprint" | "--compile-bench")) {
+        if args.iter().any(|a| matches!(a.as_str(), "--prepare-play" | "--precompile-all" | "--pb-check" | "--translation-fingerprint" | "--compile-bench" | "--native-prepare")) {
             gpu::upscale::HELPER.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         if args.iter().any(|a| matches!(a.as_str(), "--prepare-play" | "--precompile-all")) {
@@ -2386,6 +2960,10 @@ fn main() {
     // The player's diagnostic switches, before anything reads one (the host's choice included;
     // the hosted game inherits them).
     let diagnostics = apply_diagnostics();
+    // The renderer: the native one unless `DS_RENDERER=main` (after the player's file, which may
+    // ask for either; before the host, whose game process inherits the switches).
+    // SAFETY: still before any thread of ours.
+    unsafe { apply_renderer_defaults() };
     // Under front end 2 (the default) and with `--host` this process only
     // hosts dsport (its debugger; `hosted::wants_host`).
     if hosted::wants_host() {
@@ -2414,6 +2992,7 @@ This happens when other software takes that range. Restart the PC and try again.
         }
     };
     let mut cfg = parse_args();
+    let _ = native_rt::CODE_DIR.set(cfg.code_dir.clone());
     // A folder for prepared shaders and logs that the player chose (the launcher's Move) and that
     // is not there now: said, rather than the default folder taking its place in silence, where
     // the shaders would be compiled again (issue #41). The launcher asks about it itself.
@@ -2440,6 +3019,7 @@ This happens when other software takes that range. Restart the PC and try again.
     if !diagnostics.is_empty() {
         crate::warn!("diagnostics.txt in the settings folder: {}", diagnostics.join(", "));
     }
+    crate::info!("{}", renderer_line());
     // Panics (host threads abort the process) are logged with the thread
     // that panicked: the run log is what post-mortems read.
     // A panic ends the game as a crash does (the player told, the display mode back).
@@ -2458,6 +3038,7 @@ This happens when other software takes that range. Restart the PC and try again.
     mem::note_host_holes();
     mem::note_address_space();
     mem::start_commit_census();
+    reserve_heap_room();
     info!("files: {:?} layout, settings and saves in {}, logs and caches in {}", cfg.paths.layout, cfg.paths.user.display(), cfg.paths.cache.display());
     if let Some(p) = &cfg.game_problem {
         error!("game files: {}", p.replace('\n', " "));
@@ -2483,7 +3064,7 @@ This happens when other software takes that range. Restart the PC and try again.
     // running game's marker and then deleted it: the release review of 2026-11-20 night). Runs
     // of no game write none (the launcher's check left its marker behind, then read as a session
     // that did not end normally, or replaced a running game's).
-    if cfg.precompile_all.is_none() && cfg.compile_bench.is_none() && !cfg.translation_fingerprint && cfg.prepare_play.is_none() && cfg.pb_check.is_none() {
+    if cfg.precompile_all.is_none() && cfg.compile_bench.is_none() && !cfg.translation_fingerprint && cfg.prepare_play.is_none() && cfg.pb_check.is_none() && !cfg.native_prepare {
         let _ = std::fs::write(cfg.paths.running_marker(), format!("pid {}\nlog {}\n", std::process::id(), cfg.run_dir.display()));
     }
     // (Its driver reads the log from here on; the title reads the tour's automation at its boot.)
@@ -2495,8 +3076,16 @@ This happens when other software takes that range. Restart the PC and try again.
     prepplay::start();
     exception::install();
     heapsites::start();
+    recslab::start();
     hosted::init();
     hosted::self_test_maybe();
+    let _ = ::native::crashguard::HOOKS.set(::native::crashguard::Hooks {
+        arm: hosted::guard_arm,
+        disarm: hosted::guard_disarm,
+        describe: |a| exception::module_offset(a).map_or_else(|| format!("{a:#x}"), |(m, o)| format!("{m}+{o:#x}")),
+        recovered: compile_recovered,
+    });
+    compile_watch();
     if cfg.dispatch_bench {
         let code = gpu::dispbench::run();
         log::flush();
@@ -2534,6 +3123,25 @@ This happens when other software takes that range. Restart the PC and try again.
         // held them. Under the 60 s watch above.)
         if let Some(s) = std::env::var("DS_SIM_CHECK_DELAY_S").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
             std::thread::sleep(Duration::from_secs(s.min(140)));
+        }
+        // (The native renderer, the default: its device, driver and preparation key, as its
+        // preparation marks them, `native_rt::libprep::check_lines`.)
+        if !main_renderer() {
+            let code = match native_rt::libprep::check_lines() {
+                Ok(lines) => {
+                    for l in &lines {
+                        println!("{l}");
+                    }
+                    info!("translation check (native renderer): {}", lines.join(", "));
+                    0
+                }
+                Err(e) => {
+                    error!("translation check (native renderer): {e}");
+                    2
+                }
+            };
+            log::flush();
+            std::process::exit(code);
         }
         // (Translations made here are for the game's hosted sessions: their specs as those make
         // them, `fe2::specs_as_hosted`.)
@@ -2601,7 +3209,9 @@ This happens when other software takes that range. Restart the PC and try again.
         (None, None) => gpu::pcache::set_dir(cache_root.join("pipelines")),
     }
     if !cfg.headless {
-        if let Err(e) = gpu::vk::present::init("Regaliant - Demon's Souls") {
+        // (Native running on its own: the window alone, main's device not made.)
+        let r = if native_rt::own() { gpu::vk::present::init_window_only("Regaliant - Demon's Souls") } else { gpu::vk::present::init("Regaliant - Demon's Souls") };
+        if let Err(e) = r {
             warn!("no presentation window: {e}");
         }
     }
@@ -2634,7 +3244,7 @@ This happens when other software takes that range. Restart the PC and try again.
     // Safe mode: the display choices and PC settings at their defaults for this session (a
     // scratch file for the display's, the player's files left as they are).
     if cfg.safe_mode {
-        info!("safe mode (the launcher's, for this start): default settings, a window, no upscaler, HDR off, arming and held pages off, no cheats");
+        info!("safe mode (the launcher's, for this start): default settings, a window, no upscaler, HDR off, arming and held pages off");
         let scratch = cfg.paths.cache.join("safe-mode-display.txt");
         let _ = std::fs::remove_file(&scratch);
         display::init(scratch);
@@ -2650,7 +3260,7 @@ This happens when other software takes that range. Restart the PC and try again.
     // (Not the store check either: it runs without the one-session lock, and a pending Save
     // Folder move or PS5 import applied there would run beside a game started on its own; the
     // release review of 2026-11-20 night.)
-    if cfg.precompile_all.is_none() && cfg.compile_bench.is_none() && cfg.pb_check.is_none() {
+    if cfg.precompile_all.is_none() && cfg.compile_bench.is_none() && cfg.pb_check.is_none() && !cfg.native_prepare {
         hle::libs::savedata::init(pcsettings::saves::start(&cfg.paths, &hle::libs::savedata::title_id()));
     }
     // Translations kept across runs (`gpu::trcache`). (Not by the launcher's probe, which translates
@@ -2672,9 +3282,34 @@ This happens when other software takes that range. Restart the PC and try again.
     if cfg.compile_bench.is_some() || cfg.precompile_all.is_some() {
         gpu::fe2::specs_as_hosted();
     }
+    if cfg.native_prepare {
+        let code = native_rt::libprep::run(&cfg.code_dir, cfg.progress.as_deref());
+        // (A finished preparation's store compacted here when it wants it, not at the game's
+        // start, `libprep::compact_store`.)
+        if code == 0 {
+            native_rt::libprep::compact_store();
+        }
+        // (Its health line as the compute step's, for the launcher's log and tools/prephealth.py:
+        // its status and time; main's renderer's counters in it stay 0, nothing of it runs.)
+        prepplay::write_health(cfg.progress.as_deref(), &prepplay::health_line("native", code));
+        // (Its end, whatever its status: faults the driver took in it were no crashes of its
+        // compiler, `native::store::clear_crash_suspects`; a crash never reaches here.)
+        ::native::store::clear_crash_suspects();
+        log::flush();
+        // (A release build's training: the preparation's counters too, before a teardown the
+        // watch below may end.)
+        pgo_write();
+        // (A teardown that stalls in the driver ends the process 60 s later, as the compute step's.)
+        let _ = std::thread::Builder::new().name("exit-watch".into()).spawn(move || {
+            std::thread::sleep(Duration::from_secs(60));
+            unsafe { windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code as u32) };
+        });
+        std::process::exit(code);
+    }
     if let Some(a) = &cfg.compile_bench {
         let code = gpu::compbench::run(a, game::source());
         gpu::pcache::clear_crash_suspects();
+        ::native::store::clear_crash_suspects();
         log::flush();
         std::process::exit(code);
     }
@@ -2684,6 +3319,7 @@ This happens when other software takes that range. Restart the PC and try again.
         let code = gpu::compbench::precompile_all(game::source(), n, cfg.progress.as_deref(), Some(&cache_root.join("prepared.txt")));
         prepplay::write_health(cfg.progress.as_deref(), &prepplay::health_line("compute", code));
         gpu::pcache::clear_crash_suspects();
+        ::native::store::clear_crash_suspects();
         log::flush();
         // (Its work done: a teardown that stalls (a driver thread) ends the process with its own
         // status 60 s later, not the launcher's no-progress limit 15 minutes later with none; the
@@ -2817,10 +3453,12 @@ This happens when other software takes that range. Restart the PC and try again.
     // boots stalled ~40 s early in the title's start-up, FINDINGS.md
     // 2026-10-18 night; a normal boot flips within ~5 s).
     let mut boot_watch = std::env::var("DS_BOOT_WATCH").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(15);
-    // Stall watch (`DS_STALL_WATCH=<ms>`, diagnosis; 0, the default: off): once frames flip, a
-    // gap of that long without a flip logs every thread's stack and wait record while it lasts
-    // (at most `DS_STALL_WATCH_MAX` times a run, default 4; once a gap).
-    let stall_watch = std::env::var("DS_STALL_WATCH").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    // Stall watch (`DS_STALL_WATCH=<ms>`, default 10000, 0 off): once frames flip, a gap of that
+    // long without a flip logs every thread's stack and wait record while it lasts (at most
+    // `DS_STALL_WATCH_MAX` times a run, default 4; once a gap). On by default since 2026-12-15:
+    // an RTX 5080 player's picture froze with the title's threads spinning and nothing in the
+    // log, and the watch, off and tied to the old renderer's device, said nothing.
+    let stall_watch = std::env::var("DS_STALL_WATCH").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(10_000);
     let mut stall_left = std::env::var("DS_STALL_WATCH_MAX").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(4);
     let mut stall_at = (0u64, Instant::now(), false);
     // (Time in which this loop did not run, the PC asleep or the process held: not counted
@@ -2833,16 +3471,23 @@ This happens when other software takes that range. Restart the PC and try again.
         last_tick = Instant::now();
         if gap > Duration::from_secs(10) {
             slept += gap;
+            // (No flip while the PC slept: not a stall.)
+            stall_at.1 = Instant::now();
             info!("the process did not run for {:.0} s (the PC asleep or the process held): time limits extended", gap.as_secs_f64());
         }
         if stall_watch > 0 && stall_left > 0 {
             let f = gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
             if f != stall_at.0 {
                 stall_at = (f, Instant::now(), false);
-            } else if f > 30 && gpu::vk::try_ctx().is_some() && !stall_at.2 && stall_at.1.elapsed() >= Duration::from_millis(stall_watch) {
+            } else if f > 30 && !stall_at.2 && stall_at.1.elapsed() >= Duration::from_millis(stall_watch) {
                 stall_at.2 = true;
                 stall_left -= 1;
-                warn!("stall watch: no flip for {} ms after flip {f} (DS_STALL_WATCH); our threads:\n{}the title's threads and the queues:\n{}", stall_at.1.elapsed().as_millis(), host_thread_stacks(), thread_summary_ex(true));
+                // (On a thread of its own: sampling a thread suspends it, and in a driver hang it
+                // may not come back; this loop handles the window's close and the time limit.)
+                let ms = stall_at.1.elapsed().as_millis();
+                let _ = std::thread::Builder::new().name("stall-watch".into()).spawn(move || {
+                    warn!("stall watch: no flip for {ms} ms after flip {f} (DS_STALL_WATCH); our threads:\n{}the title's threads and the queues:\n{}", host_thread_stacks(), thread_summary_ex(true));
+                });
             }
         }
         if boot_watch > 0 && start.elapsed() >= Duration::from_secs(boot_watch) {
@@ -2882,5 +3527,39 @@ This happens when other software takes that range. Restart the PC and try again.
                 shutdown(0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod end_tests {
+    use super::*;
+
+    #[test]
+    fn heap_refused_tries_again() {
+        // (A request that goes through on its third try is answered; a huge one fails at once.)
+        let tries = std::sync::atomic::AtomicU32::new(0);
+        let mut x = 0u8;
+        let px = &mut x as *mut u8;
+        let p = heap_refused(4096, || if tries.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 2 { px } else { std::ptr::null_mut() });
+        assert_eq!(p, px);
+        assert_eq!(tries.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert!(heap_refused(HUGE_ALLOC + 1, || px).is_null());
+    }
+
+    #[test]
+    fn crash_message_names_missing_game_files() {
+        assert!(fatal_text(0xD501, "fatal exception").contains("cannot recover"));
+        hle::kernel::fs::note_missing_game_file("/savedata0/not-a-game-file");
+        assert_eq!(hle::kernel::fs::missing_game_files().0, 0);
+        hle::kernel::fs::note_missing_game_file("/app0/levels/a.cmsh");
+        hle::kernel::fs::note_missing_game_file("/app0/levels/b.cmsh");
+        // (A missing file opened again counts once.)
+        hle::kernel::fs::note_missing_game_file("/app0/levels/a.cmsh");
+        let t = fatal_text(0xD501, "fatal exception");
+        assert!(t.contains("2 of its files are missing"), "{t}");
+        assert!(t.contains("app0/levels/a.cmsh"), "{t}");
+        assert!(!t.contains(';'));
+        // (The other ends keep their own messages.)
+        assert!(fatal_text(EXIT_MEMORY, "out of memory").contains("ran out of memory"));
     }
 }
