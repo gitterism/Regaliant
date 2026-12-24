@@ -3,7 +3,7 @@ name: Build Regaliant Windows
 on:
   workflow_dispatch:
 env:
-  RUSTFLAGS: "-A unsafe_op_in_unsafe_fn"
+  RUSTFLAGS: "-A unsafe_op_in_unsafe_fn -C target-cpu=cometlake"
 jobs:
   build:
     runs-on: windows-latest
